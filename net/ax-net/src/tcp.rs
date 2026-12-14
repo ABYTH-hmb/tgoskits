@@ -894,6 +894,15 @@ impl SocketOps for TcpSocket {
                     }
                     Ok(())
                 })?;
+                // A write shutdown commits the queued response and FIN. Give
+                // the executor one pass before an immediate zero-linger close
+                // can abort them. No socket lock or state guard is held here.
+                if how.has_write() {
+                    let linger = *self.linger.lock();
+                    if linger.enabled && linger.seconds == 0 {
+                        crate::flush_egress();
+                    }
+                }
             }
         }
 

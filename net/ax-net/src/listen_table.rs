@@ -204,8 +204,30 @@ impl ListenTable {
         if remove_port {
             self.tcp.lock().remove(&listen_endpoint.port);
         }
+        // The listener no longer owns the detached queue. A client can
+        // already be waiting for a reply before accept() takes its child.
+        // Let the executor transmit the reset before recycling that handle.
+        let mut queued_reset = false;
         for handle in handles {
-            SOCKET_SET.remove(handle);
+            let reset = SOCKET_SET.with_socket_mut(handle, |socket: &mut tcp::Socket| {
+                if !matches!(socket.state(), State::Established | State::CloseWait) {
+                    return false;
+                }
+                socket.abort();
+                true
+            });
+            if reset {
+                let now = smoltcp::time::Instant::from_micros_const(
+                    (ax_hal::time::monotonic_time_nanos() / 1_000) as i64,
+                );
+                crate::orphan::add_orphan(handle, now);
+                queued_reset = true;
+            } else {
+                SOCKET_SET.remove(handle);
+            }
+        }
+        if queued_reset {
+            crate::request_poll();
         }
     }
 
