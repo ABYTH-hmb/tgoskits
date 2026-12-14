@@ -16,6 +16,8 @@ const SOFTRST_CON_OFFSET: u32 = 0x0a00;
 const SECURE_NS_GATE_INDEX: u32 = 0x10000 / 4;
 const PCLK_I2C1: ClkId = ClkId::new(110);
 const CLK_I2C1: ClkId = ClkId::new(122);
+// ROCK 4D BSP binding. CLK_TSADC is sourced directly from xin24m.
+const CLK_TSADC: ClkId = ClkId::new(134);
 const PCLK_NPUTOP_ROOT: ClkId = ClkId::new(239);
 const PCLK_OTPC_NS: ClkId = ClkId::new(545);
 const CLK_OTPC_NS: ClkId = ClkId::new(548);
@@ -137,6 +139,10 @@ impl Cru {
     }
 
     fn clk_get_rate(&self, id: ClkId) -> ClockResult<u64> {
+        if id == CLK_TSADC {
+            let divider = (self.read(clksel_con(59)) & 0xff) + 1;
+            return Ok(OSC_HZ / u64::from(divider));
+        }
         if id == CLK_I2C1 {
             let mux = (self.read(clksel_con(57)) & 3) as usize;
             return Ok([GPLL_HZ / 6, CPLL_HZ / 10, CPLL_HZ / 20, OSC_HZ][mux]);
@@ -166,6 +172,15 @@ impl Cru {
     }
 
     fn clk_set_rate(&mut self, id: ClkId, rate_hz: u64) -> ClockResult<u64> {
+        if id == CLK_TSADC {
+            // FDT defaults run before the thermal driver can check ownership.
+            // Acknowledge an already satisfied request but never retime a
+            // potentially active shutdown controller.
+            if rate_hz == 2_000_000 && self.clk_get_rate(id)? == rate_hz {
+                return Ok(rate_hz);
+            }
+            return Err(ClockError::invalid_rate(id, rate_hz));
+        }
         if id == CLK_RKNN_DSU0 {
             if rate_hz != RKNN_DSU0_FIXED_HZ {
                 return Err(ClockError::invalid_rate(id, rate_hz));
@@ -271,4 +286,29 @@ const fn clksel_con(index: u32) -> u32 {
 
 const fn clkgate_con(index: u32) -> u32 {
     CLKGATE_CON_OFFSET + index * 4
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    #[test]
+    fn tsadc_accepts_only_the_existing_two_mhz_assignment() {
+        let mut regs = vec![0_u32; 0x5_0000 / 4];
+        let base = core::ptr::NonNull::new(regs.as_mut_ptr().cast()).unwrap();
+        let mut cru = Cru::new(base, base);
+        let id = ClkId::new(134);
+        let select = (0x300 + 59 * 4) / 4;
+        regs[select] = 0xab0b;
+        assert_eq!(cru.clk_get_rate(id).unwrap(), 2_000_000);
+        assert_eq!(cru.clk_set_rate(id, 2_000_000).unwrap(), 2_000_000);
+        assert!(cru.clk_set_rate(id, 1_000_000).is_err());
+        assert_eq!(regs[select], 0xab0b);
+        regs[select] = 23;
+        assert_eq!(cru.clk_get_rate(id).unwrap(), 1_000_000);
+        assert!(cru.clk_set_rate(id, 2_000_000).is_err());
+        assert_eq!(regs[select], 23);
+    }
 }
