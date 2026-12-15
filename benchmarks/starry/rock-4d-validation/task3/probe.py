@@ -1,4 +1,4 @@
-import os, sys, time
+import os, secrets, sys, time
 import rclpy
 from rcl_interfaces.srv import GetParameters
 from rcl_interfaces.msg import ParameterValue
@@ -8,7 +8,8 @@ from rclpy.qos import qos_profile_services_default
 role=sys.argv[1]
 name='/rock4d/net_probe'
 def say(*args): print('%.3f'%time.monotonic(),*args,flush=True)
-say('PID',os.getpid(),'role',role,'domain',os.environ.get('ROS_DOMAIN_ID'),'RMW',rclpy.get_rmw_implementation_identifier())
+instance = secrets.token_hex(8)
+say('PID',os.getpid(),'role',role,'domain',os.environ.get('ROS_DOMAIN_ID'),'RMW',rclpy.get_rmw_implementation_identifier(),'instance',instance)
 try:
     import netifaces as nf
     say("interfaces",[(i,[e.get("addr") for e in nf.ifaddresses(i).get(nf.AF_INET,[])]) for i in nf.interfaces()])
@@ -20,8 +21,9 @@ ex=SingleThreadedExecutor()
 ex.add_node(n)
 def answer(req,res):
     if len(req.names)==1:
-        say("REQUEST",req.names[0])
         res.values=[ParameterValue(type=4,string_value="ROCK4D/"+req.names[0])]
+        say("REQUEST", req.names[0], "reply", res.values[0].string_value,
+            "PID", os.getpid(), "instance", instance)
     return res
 try:
     if role=='server':
@@ -29,7 +31,6 @@ try:
         say("SERVER_READY",name,'PID',os.getpid())
         while rclpy.ok(): ex.spin_once(timeout_sec=.25)
     else:
-        import secrets
         c=n.create_client(GetParameters,name)
         start=time.monotonic()
         say("CLIENT_READY", name,'PID',os.getpid(),'init_ms',round(1000*(start-t0)))
@@ -44,15 +45,22 @@ try:
             calls+=1
             nonce=secrets.token_hex(5)+'-'+str(calls)
             t1=time.monotonic()
+            say("SEND", nonce, "PID", os.getpid(), "instance", instance)
             req=GetParameters.Request(names=[nonce])
             f=c.call_async(req)
             ex.spin_until_future_complete(f,timeout_sec=3.0)
-            if f.done() and f.result() and len(f.result().values)==1 and f.result().values[0].string_value=='ROCK4D/'+nonce:
-                success+=1
-                say('RESPONSE_OK',nonce,'ms',round((time.monotonic()-t1)*1000,2),'PID',os.getpid())
-            else:
-                if not f.done(): f.cancel()
+            if not f.done():
+                f.cancel()
                 say('CALL_TIMEOUT',nonce)
+            elif (f.result() and len(f.result().values)==1
+                  and f.result().values[0].type == 4
+                  and f.result().values[0].string_value=='ROCK4D/'+nonce):
+                success+=1
+                say('RESPONSE_OK',nonce,'ms',round((time.monotonic()-t1)*1000,2),
+                    'PID',os.getpid(),'instance',instance,'reply',f.result().values[0].string_value)
+            else:
+                say('INVALID_RESPONSE', nonce, repr(f.result()))
+                sys.exit(5)
             if (limit<=0 and calls>=3) or (limit>0 and time.monotonic()-first>=limit): break
             ex.spin_once(timeout_sec=.25)
             time.sleep(.95 if limit>0 else .2)
