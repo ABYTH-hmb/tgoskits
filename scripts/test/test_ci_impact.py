@@ -176,6 +176,17 @@ class CiImpactTests(unittest.TestCase):
             ("arceos:aarch64", "arceos:x86_64"),
         )
 
+    def test_explicit_axtest_triples_override_linux_doc_targets(self) -> None:
+        package = next(p for p in self.packages if p["name"] == "ktest-only")
+        package["metadata"] = {
+            "docs": {"rs": {"targets": ["aarch64-unknown-linux-musl"]}},
+            "axtest": {"target_triples": [ci_impact.ARCH_TARGETS["aarch64"]]},
+        }
+        self.assertEqual(ci_impact._package_axtest_arches(package), {"aarch64"})
+        package["metadata"]["axtest"]["target_triples"] = [1]
+        with self.assertRaises(ci_impact.ImpactError):
+            ci_impact._package_axtest_arches(package)
+
     def test_markdown_and_apps_do_not_expand_runtime_impact(self) -> None:
         impact = ci_impact.analyze_changed_paths(
             self.workspace_root,

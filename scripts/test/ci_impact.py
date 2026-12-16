@@ -616,19 +616,24 @@ def _affected_axtest_runs_in_arceos_ci(
 
 def _package_axtest_arches(package: dict) -> set[str]:
     package_metadata = package.get("metadata") or {}
-    docs_metadata = package_metadata.get("docs") or {}
-    if not isinstance(docs_metadata, dict):
-        raise ImpactError(f"invalid docs metadata for `{package['name']}`")
-    rustdoc_metadata = docs_metadata.get("rs") or {}
-    if not isinstance(rustdoc_metadata, dict):
-        raise ImpactError(f"invalid docs.rs metadata for `{package['name']}`")
-    declared_targets = rustdoc_metadata.get("targets")
+    # Match axbuild's ktest discovery. For example, axvm documents Linux
+    # targets but declares a bare-metal AArch64 target for its runtime tests.
+    axtest_metadata = package_metadata.get("axtest") or {}
+    declared_targets = axtest_metadata.get("target_triples")
+    if declared_targets is None:
+        docs_metadata = package_metadata.get("docs") or {}
+        if not isinstance(docs_metadata, dict):
+            raise ImpactError(f"invalid docs metadata for `{package['name']}`")
+        rustdoc_metadata = docs_metadata.get("rs") or {}
+        if not isinstance(rustdoc_metadata, dict):
+            raise ImpactError(f"invalid docs.rs metadata for `{package['name']}`")
+        declared_targets = rustdoc_metadata.get("targets")
     if declared_targets is None:
         return {"x86_64"}
     if not isinstance(declared_targets, list) or any(
         not isinstance(target, str) for target in declared_targets
     ):
-        raise ImpactError(f"invalid docs.rs targets for `{package['name']}`")
+        raise ImpactError(f"invalid test targets for `{package['name']}`")
     target_to_arch = {target: arch for arch, target in ARCH_TARGETS.items()}
     supported_arches = {
         target_to_arch[target]
