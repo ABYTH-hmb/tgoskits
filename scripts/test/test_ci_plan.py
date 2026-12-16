@@ -1372,6 +1372,27 @@ command = "true"
         self.assertTrue(any(row["container_image"].startswith("ghcr.io/contributor/") for row in static_rows.values()))
         self.assertTrue(any(row["download_xtask_bin_artifact"] for row in test_rows.values()))
 
+    def test_rock4d_fork_uses_public_images_on_hosted_runners(self) -> None:
+        for event in ("push", "pull_request"):
+            with self.subTest(event=event):
+                plan = ci_plan.build_main_plan(ci_plan.PlanContext(
+                    repository="MF-B/tgoskits",
+                    repository_owner="MF-B",
+                    event_name=event,
+                    head_repository="contributor/tgoskits" if event == "pull_request" else "",
+                    base_ref="rk3576/integration",
+                ))
+                rows = plan["static_matrix"]["include"] + main_test_rows(plan)
+                self.assertTrue(all(row["runs_on"] == ["ubuntu-latest"] for row in rows))
+                self.assertEqual(
+                    {row["container_image"] for row in rows if row["container_image"]},
+                    {
+                        "ghcr.io/rcore-os/tgoskits-container:latest",
+                        "ghcr.io/rcore-os/tgoskits-container-axvisor-lvz:latest",
+                    },
+                )
+        self.assertEqual(ci_plan._container_image("host", "MF-B/tgoskits"), "")
+
     def test_fork_pull_request_keeps_only_secret_free_board_runners(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
