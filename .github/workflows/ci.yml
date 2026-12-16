@@ -10,6 +10,8 @@ on:
       - "**/docs/**"
       - "**/doc/**"
   pull_request:
+    # Adding ci:rerun tests the current merge ref after a base branch fix.
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - ".cargo/**"
       - "container/**"
@@ -74,7 +76,8 @@ jobs:
     if: >-
       github.event_name == 'push' ||
       github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'pull_request'
+      (github.event_name == 'pull_request' &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:rerun'))
     runs-on: ubuntu-latest
     permissions:
       actions: write

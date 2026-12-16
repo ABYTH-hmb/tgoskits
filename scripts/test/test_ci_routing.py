@@ -135,6 +135,17 @@ class RunnerTrustTests(unittest.TestCase):
         condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
         self.assertIn("github.event_name == 'pull_request'", condition)
 
+    def test_rerun_label_preserves_default_pr_events(self) -> None:
+        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+        pull_request = mapping_block(mapping_block(workflow, "on", 0), "pull_request", 2)
+        self.assertIn("types: [opened, synchronize, reopened, labeled]", pull_request)
+        job = mapping_block(workflow, "plan_ci", 2)
+        condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
+        self.assertIn(
+            "(github.event.action != 'labeled' || github.event.label.name == 'ci:rerun')",
+            condition,
+        )
+
     def test_fork_pr_matrix_allows_only_upstream_secret_free_board_opt_in(self) -> None:
         workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
         job = mapping_block(workflow, "run", 2)
