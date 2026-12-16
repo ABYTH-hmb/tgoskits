@@ -253,6 +253,24 @@ class CiImpactTests(unittest.TestCase):
         )
         self.assertEqual(impact.input_selections, (selection,))
 
+    def test_manual_rock_4d_probes_preserve_other_suite_and_package_inputs(self) -> None:
+        suite = Path("benchmarks/starry/rock-4d-validation-other/case.toml")
+        impact = ci_impact.analyze_changed_paths(
+            self.workspace_root,
+            [
+                Path("benchmarks/starry/rock-4d-validation/task6/build.sh"),
+                Path("benchmarks/starry/rock-4d-vdpu383/bench.h"),
+                Path("benchmarks/starry/rock-4d-tennis-follow/main.c"),
+                Path("components/shared/src/lib.rs"),
+                suite,
+            ],
+            self.metadata_by_arch,
+        )
+        self.assertFalse(impact.full)
+        self.assertEqual(impact.input_selections, ("starry:board:rock-4d",))
+        self.assertEqual(impact.changed_packages, ("shared",))
+        self.assertEqual(impact.test_suite_paths, (suite.as_posix(),))
+
     def test_os_specific_config_without_arch_hint_selects_all_os_arches(self) -> None:
         impact = ci_impact.analyze_changed_paths(
             self.workspace_root,

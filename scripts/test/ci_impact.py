@@ -38,6 +38,13 @@ FULL_PREFIXES = (
     Path("os/axvisor/xtask"),
 )
 IGNORED_APP_PREFIX = Path("apps")
+# These directories contain manual hardware probes and captured results, not
+# `starry app` suites. Unavailable board inputs retain OS-wide CI coverage.
+ROCK_4D_PROBES = (
+    Path("benchmarks/starry/rock-4d-validation"),
+    Path("benchmarks/starry/rock-4d-vdpu383"),
+    Path("benchmarks/starry/rock-4d-tennis-follow"),
+)
 TEST_SUITE_PATHS = (
     (Path("test-suit/arceos"), "arceos"),
     (Path("test-suit/starryos"), "starry"),
@@ -640,6 +647,8 @@ def _is_known_input_path(path: Path) -> bool:
 
 
 def _test_suite_os(path: Path) -> str | None:
+    if any(_is_prefix(path, prefix) for prefix in ROCK_4D_PROBES):
+        return None
     for prefix, os_name in TEST_SUITE_PATHS:
         if _is_prefix(path, prefix):
             return os_name
@@ -647,6 +656,9 @@ def _test_suite_os(path: Path) -> str | None:
 
 
 def _known_input_selections(path: Path) -> set[str]:
+    if any(_is_prefix(path, prefix) for prefix in ROCK_4D_PROBES):
+        return {"starry:board:rock-4d"}
+
     for prefix, selection in CI_OWNED_APP_INPUTS:
         if _is_prefix(path, prefix):
             return {selection}
