@@ -1344,8 +1344,10 @@ mod tests {
         panic!("TCP pair did not become idle");
     }
 
-    #[test]
-    fn consuming_receive_window_publishes_progress_after_an_early_poll() {
+    // The test interfaces poll the same socket set as the TcpSocket wrappers.
+    static TCP_PAIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn connected_tcp_pair(now: Instant) -> (TcpPair, Interface, Loopback) {
         let pair = TcpPair([TcpSocket::new(), TcpSocket::new()]);
         let [receiver, sender] = &pair.0;
         for socket in &pair.0 {
@@ -1359,7 +1361,6 @@ mod tests {
             });
         }
 
-        let now = Instant::from_millis(0);
         let address = Ipv4Address::new(127, 0, 0, 1);
         let mut device = Loopback::new(Medium::Ip);
         let mut interface = Interface::new(Config::new(HardwareAddress::Ip), &mut device, now);
@@ -1372,6 +1373,16 @@ mod tests {
         });
         poll_tcp_pair(&mut interface, &mut device, now);
         receiver.state.set(State::Connected);
+        sender.state.set(State::Connected);
+        (pair, interface, device)
+    }
+
+    #[test]
+    fn consuming_receive_window_publishes_progress_after_an_early_poll() {
+        let _pair_lock = TCP_PAIR_LOCK.lock().unwrap();
+        let now = Instant::from_millis(0);
+        let (pair, mut interface, mut device) = connected_tcp_pair(now);
+        let [receiver, sender] = &pair.0;
         sender.with_smol_socket(|socket| assert_eq!(socket.send_slice(&[0x5a; 40]), Ok(40)));
         poll_tcp_pair(&mut interface, &mut device, now);
         assert_eq!(receiver.with_smol_socket(|socket| socket.recv_queue()), 32);
@@ -1407,6 +1418,43 @@ mod tests {
             Ok(8)
         );
         assert_eq!(tail, [0x5a; 8]);
+    }
+
+    #[test]
+    fn buffered_data_remains_readable_after_peer_fin() {
+        let _pair_lock = TCP_PAIR_LOCK.lock().unwrap();
+        let now = Instant::from_millis(0);
+        let (pair, mut interface, mut device) = connected_tcp_pair(now);
+        let [receiver, sender] = &pair.0;
+        let payload = [1, 2, 3, 4];
+        sender.with_smol_socket(|socket| assert_eq!(socket.send_slice(&payload), Ok(4)));
+        poll_tcp_pair(&mut interface, &mut device, now);
+        sender.shutdown(Shutdown::Write).unwrap();
+        poll_tcp_pair(&mut interface, &mut device, now);
+        assert_eq!(
+            receiver.with_smol_socket(|socket| socket.state()),
+            smol::State::CloseWait
+        );
+
+        let events = receiver.poll();
+        assert!(events.contains(IoEvents::IN));
+        assert!(!events.contains(IoEvents::ERR));
+        let mut socket_error = -1;
+        receiver
+            .get_option(GetSocketOption::Error(&mut socket_error))
+            .unwrap();
+        assert_eq!(socket_error, 0);
+
+        let mut received = [0; 4];
+        assert_eq!(
+            receiver.try_recv(&mut received[..], &mut RecvOptions::default()),
+            Ok(4)
+        );
+        assert_eq!(received, payload);
+        assert_eq!(
+            receiver.try_recv(&mut received[..], &mut RecvOptions::default()),
+            Ok(0)
+        );
     }
 
     #[test]

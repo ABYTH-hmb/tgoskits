@@ -225,17 +225,48 @@ mod tests {
 
     use smoltcp::{
         iface::{Config, Interface, PollResult},
-        phy::{Loopback, Medium},
+        phy::{Device, DeviceCapabilities, Loopback, Medium},
         wire::{HardwareAddress, IpCidr, Ipv4Address},
     };
 
     use super::*;
 
+    struct BackpressuredLoopback {
+        inner: Loopback,
+        tx_blocked: bool,
+    }
+
+    impl Device for BackpressuredLoopback {
+        type RxToken<'a> = <Loopback as Device>::RxToken<'a>;
+        type TxToken<'a> = <Loopback as Device>::TxToken<'a>;
+
+        fn receive(&mut self, now: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            if self.tx_blocked {
+                return None;
+            }
+            self.inner.receive(now)
+        }
+
+        fn transmit(&mut self, now: Instant) -> Option<Self::TxToken<'_>> {
+            if self.tx_blocked {
+                return None;
+            }
+            self.inner.transmit(now)
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            self.inner.capabilities()
+        }
+    }
+
     #[test]
     fn reset_survives_reaping_until_egress() {
         let now = Instant::from_millis(0);
         let address = Ipv4Address::new(127, 0, 0, 1);
-        let mut link = Loopback::new(Medium::Ip);
+        let mut link = BackpressuredLoopback {
+            inner: Loopback::new(Medium::Ip),
+            tx_blocked: false,
+        };
         let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut link, now);
         iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(address.into(), 8)).unwrap());
         let mut sockets = SocketSet::new(vec![]);
@@ -243,33 +274,58 @@ mod tests {
             tcp::SocketBuffer::new(vec![0; 32]),
             tcp::SocketBuffer::new(vec![0; 32]),
         );
+        let mut peer = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 32]),
+            tcp::SocketBuffer::new(vec![0; 32]),
+        );
+        peer.listen((address, 32100)).unwrap();
         socket
             .connect(iface.context(), (address, 32100), 32101)
             .unwrap();
-        socket.abort();
         let handle = sockets.add(socket);
+        let peer = sockets.add(peer);
+        for _ in 0..4 {
+            iface.poll(now, &mut link, &mut sockets);
+        }
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Established
+        );
+        assert_eq!(
+            sockets.get::<tcp::Socket>(peer).state(),
+            tcp::State::Established
+        );
+
+        sockets.get_mut::<tcp::Socket>(handle).abort();
         let pool = Mutex::new(vec![OrphanSocket {
             handle,
             orphaned_at: now,
         }]);
 
-        // Simulate a poll cycle with no available TX token by withholding
-        // egress. The next poll must still be able to send the queued RST.
-        reap_from(&pool, now, &mut sockets);
-        assert!(sockets.iter().any(|(id, _)| id == handle));
-        iface.poll_egress(now, &mut link, &mut sockets);
-        assert!(
-            sockets
-                .get::<tcp::Socket>(handle)
-                .remote_endpoint()
-                .is_none()
-        );
+        link.tx_blocked = true;
         assert_eq!(
             iface.poll_egress(now, &mut link, &mut sockets),
             PollResult::None
         );
         reap_from(&pool, now, &mut sockets);
-        assert_eq!(sockets.iter().count(), 0);
+        assert!(sockets.iter().any(|(id, _)| id == handle));
+        assert!(
+            sockets
+                .get::<tcp::Socket>(handle)
+                .remote_endpoint()
+                .is_some()
+        );
+        assert_eq!(
+            sockets.get::<tcp::Socket>(peer).state(),
+            tcp::State::Established
+        );
+
+        link.tx_blocked = false;
+        iface.poll_egress(now, &mut link, &mut sockets);
+        iface.poll_ingress_single(now, &mut link, &mut sockets);
+        assert_eq!(sockets.get::<tcp::Socket>(peer).state(), tcp::State::Closed);
+        reap_from(&pool, now, &mut sockets);
+        assert!(!sockets.iter().any(|(id, _)| id == handle));
         assert!(pool.lock().is_empty());
     }
 }
