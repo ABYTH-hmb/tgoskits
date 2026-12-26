@@ -390,10 +390,28 @@ impl TcpSocket {
         &mut self,
     ) -> Option<(core::time::Duration, impl Future<Output = ()> + '_)> {
         let linger = *self.linger.lock();
-        if !linger.enabled || linger.seconds == 0 || self.state.get() != State::Connected {
+        if !linger.enabled || linger.seconds == 0 {
             return None;
         }
-        self.with_smol_socket(|socket| socket.close());
+        // Full shutdown closes the public handle before queued data and FIN
+        // are acknowledged. The transport still owns the final-close wait.
+        let pending_close = self.with_smol_socket(|socket| {
+            if !matches!(
+                socket.state(),
+                smol::State::Established
+                    | smol::State::CloseWait
+                    | smol::State::FinWait1
+                    | smol::State::Closing
+                    | smol::State::LastAck
+            ) {
+                return false;
+            }
+            socket.close();
+            true
+        });
+        if !pending_close {
+            return None;
+        }
         request_poll();
         let wait = async {
             let _ = crate::poll_socket_io(self, IoEvents::OUT, false, || {
@@ -952,6 +970,10 @@ impl TcpSocket {
         events: IoEvents,
         mut register: impl FnMut(&PollSet, IoEvents),
     ) {
+        // ERR and HUP are reported even when the caller requests no events.
+        // Register transport wakeups for them so a reset cannot wait for timeout.
+        let recv_events = IoEvents::IN | IoEvents::RDHUP | IoEvents::ERR | IoEvents::HUP;
+        let send_events = IoEvents::OUT | IoEvents::ERR | IoEvents::HUP;
         let mut accept_registration = None;
         if self.state.get() == State::Listening && events.intersects(IoEvents::IN | IoEvents::RDHUP)
         {
@@ -967,25 +989,25 @@ impl TcpSocket {
                 }
             }
         }
-        let recv_waker = if events.intersects(IoEvents::IN | IoEvents::RDHUP) {
+        let recv_waker = if events.intersects(recv_events) {
             // Socket registration runs from task poll context before taking the
             // socket-set lock.
-            register(&self.poll_rx, IoEvents::IN | IoEvents::RDHUP);
+            register(&self.poll_rx, recv_events);
             Some(Waker::from(Arc::new(SocketDeferPollWake::new(
                 self.poll_rx.clone(),
-                IoEvents::IN | IoEvents::RDHUP,
+                recv_events,
                 self.readiness_version.clone(),
             ))))
         } else {
             None
         };
-        let send_waker = if events.contains(IoEvents::OUT) {
+        let send_waker = if events.intersects(send_events) {
             // Socket registration runs from task poll context before taking the
             // socket-set lock.
-            register(&self.poll_tx, IoEvents::OUT);
+            register(&self.poll_tx, send_events);
             Some(Waker::from(Arc::new(SocketDeferPollWake::new(
                 self.poll_tx.clone(),
-                IoEvents::OUT,
+                send_events,
                 self.readiness_version.clone(),
             ))))
         } else {
@@ -1008,7 +1030,7 @@ impl TcpSocket {
                 socket.register_send_waker(waker);
             }
         });
-        if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
+        if events.intersects(recv_events | send_events) {
             register(&self.poll_rx, events);
             self.general
                 .register_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
