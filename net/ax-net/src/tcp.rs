@@ -1458,6 +1458,72 @@ mod tests {
     }
 
     #[test]
+    fn reset_notifies_error_only_observers() {
+        let _pair_lock = TCP_PAIR_LOCK.lock().unwrap();
+        let now = Instant::from_millis(0);
+        let (pair, mut interface, mut device) = connected_tcp_pair(now);
+        let [receiver, sender] = &pair.0;
+        let mut observer = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(Waker::noop());
+        // SAFETY: this test registers in task context, holds no socket-set
+        // lock, and keeps the registrar alive through the protocol transition.
+        unsafe { receiver.register_shared(&mut observer, IoEvents::ERR | IoEvents::HUP) };
+        assert!(observer.is_armed());
+
+        sender.with_smol_socket(|socket| socket.abort());
+        poll_tcp_pair(&mut interface, &mut device, now);
+        crate::drain_deferred_poll_wakes();
+
+        assert!(
+            !observer.is_armed(),
+            "RST must notify without a timeout recheck"
+        );
+        assert!(receiver.poll().contains(IoEvents::ERR | IoEvents::HUP));
+    }
+
+    #[test]
+    fn full_shutdown_preserves_linger_until_queued_data_and_fin_are_acked() {
+        let _pair_lock = TCP_PAIR_LOCK.lock().unwrap();
+        let now = Instant::from_millis(0);
+        let (mut pair, mut interface, mut device) = connected_tcp_pair(now);
+        let [receiver, sender] = &mut pair.0;
+        let payload = [0x5a; 64];
+        sender.with_smol_socket(|socket| assert_eq!(socket.send_slice(&payload), Ok(64)));
+        *sender.linger.lock() = Linger {
+            enabled: true,
+            seconds: 1,
+        };
+        sender.shutdown(Shutdown::Both).unwrap();
+
+        let (timeout, wait) = sender
+            .start_linger()
+            .expect("full shutdown must retain linger");
+        assert_eq!(timeout, core::time::Duration::from_secs(1));
+        let mut wait = Box::pin(wait);
+        let mut context = core::task::Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+
+        let mut received = Vec::new();
+        let mut eof = false;
+        for _ in 0..8 {
+            poll_tcp_pair(&mut interface, &mut device, now);
+            let mut buffer = [0; 32];
+            match receiver.try_recv(&mut buffer[..], &mut RecvOptions::default()) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(count) => received.extend_from_slice(&buffer[..count]),
+                Err(NetError::WouldBlock) => {}
+                result => panic!("unexpected receive result: {result:?}"),
+            }
+        }
+        assert_eq!(received, payload);
+        assert!(eof);
+        poll_tcp_pair(&mut interface, &mut device, now);
+        assert!(wait.as_mut().poll(&mut context).is_ready());
+    }
+
+    #[test]
     fn half_shutdown_keeps_connected_public_state() {
         for how in [Shutdown::Read, Shutdown::Write] {
             let socket = TcpSocket::new();

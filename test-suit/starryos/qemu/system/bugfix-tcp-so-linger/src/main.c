@@ -229,6 +229,8 @@ static void positive_linger(int listener, struct sockaddr_in *addr, int backpres
     }
     long long elapsed;
     if (backpressure) {
+        if (backpressure == 2)
+            CHECK(syscall(SYS_shutdown, peer, SHUT_RDWR) == 0);
         elapsed = close_both(peer);
     } else {
         long long start = now_ms();
@@ -253,6 +255,34 @@ static void positive_linger(int listener, struct sockaddr_in *addr, int backpres
     CHECK(close(client) == 0);
 }
 
+static void *delayed_reset(void *arg)
+{
+    usleep(100000);
+    CHECK(syscall(SYS_close, *(int *)arg) == 0);
+    return NULL;
+}
+
+static void poll_reset(int listener, struct sockaddr_in *addr)
+{
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(client >= 0 && connect(client, (struct sockaddr *)addr, sizeof(*addr)) == 0);
+    int peer = accept(listener, NULL, NULL);
+    CHECK(peer >= 0);
+    set_linger(peer, 1, 0);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, delayed_reset, &peer) == 0);
+    struct pollfd p = {.fd = client, .events = 0};
+    long long start = now_ms();
+    struct timespec timeout = {.tv_sec = 1, .tv_nsec = 500000000};
+    int count = syscall(SYS_ppoll, &p, 1, &timeout, NULL, 0);
+    long long elapsed = now_ms() - start;
+    printf("RST count=%d revents=0x%x elapsed_ms=%lld\n", count, (unsigned)p.revents, elapsed);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(close(client) == 0);
+    CHECK(count == 1 && (p.revents & (POLLERR | POLLHUP)) == (POLLERR | POLLHUP));
+    CHECK(elapsed < 1200);
+}
+
 int main(void)
 {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -275,6 +305,8 @@ int main(void)
     queued_reset(listener, &addr, RECV_FIRST);
     queued_reset(listener, &addr, ERROR_FIRST);
     queued_reset(listener, &addr, SEND_FIRST);
+    poll_reset(listener, &addr);
+    positive_linger(listener, &addr, 2);
     CHECK(close(listener) == 0);
     puts("PASS TCP SO_LINGER");
     return 0;
