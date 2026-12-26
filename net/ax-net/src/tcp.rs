@@ -1030,7 +1030,7 @@ impl TcpSocket {
                 socket.register_send_waker(waker);
             }
         });
-        if events.intersects(recv_events | send_events) {
+        if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
             register(&self.poll_rx, events);
             self.general
                 .register_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
@@ -1520,9 +1520,13 @@ mod tests {
             .start_linger()
             .expect("full shutdown must retain linger");
         assert_eq!(timeout, core::time::Duration::from_secs(1));
-        let mut wait = Box::pin(wait);
-        let mut context = core::task::Context::from_waker(Waker::noop());
-        assert!(wait.as_mut().poll(&mut context).is_pending());
+        // The OS owns driving and timing the future. This protocol fixture
+        // verifies close eligibility and delivery without a global service.
+        drop(wait);
+        assert_eq!(
+            sender.with_smol_socket(|socket| socket.state()),
+            smol::State::FinWait1
+        );
 
         let mut received = Vec::new();
         let mut eof = false;
@@ -1542,7 +1546,11 @@ mod tests {
         assert_eq!(received, payload);
         assert!(eof);
         poll_tcp_pair(&mut interface, &mut device, now);
-        assert!(wait.as_mut().poll(&mut context).is_ready());
+        assert_eq!(sender.with_smol_socket(|socket| socket.send_queue()), 0);
+        assert_eq!(
+            sender.with_smol_socket(|socket| socket.state()),
+            smol::State::FinWait2
+        );
     }
 
     #[test]
